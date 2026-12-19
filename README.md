@@ -33,10 +33,11 @@ dsh-atomic-write / dsh-tools），由 dsh 以链接方式提供，随宿主版�
   注入预算 32 KiB，超预算时强加载降级为索引行而不是消失（见 `lib/rules.js`）。
 - **AI 改规则要审批**：Agent 调 `z_dsh_control_center_rule_write` / `_delete` 时会弹确认框。
   审批档位三选一：每次询问（默认）/ 始终允许 / 禁止且不再询问；「此工作区始终允许」可豁免并在规则页清除。
-- **MCP 服务器（官方接入）**：每台服务器是 profile `cordis.patch.yml` 里的一条
-  `@deepseek-ai/dsh-mcp-client` 行，写在带标记的**托管块**里，由官方 Loader 挂载/重连/卸载。
-  支持 stdio 与 streamable-http、环境变量与请求头、超时、对 Agent 启停、实时挂载状态与失败原因；
-  一键把旧 `~/.dsh/mcp.json` 迁移成官方行（同名跳过，旧文件保留）。手工写进 profile 的行只读展示。
+- **MCP 服务器（连接器桥接）**：以 DSH 的**连接器**为唯一真源，订阅 `ctx.connectors.watchServers()`
+  显示自定义 MCP 服务器；新增、编辑、启停、删除都写进连接器，由连接器负责挂载、重连与工具注入。
+  本插件不再自己写 MCP 行、也不做 MCP 上下文注入，避免同一台服务器被注入两次。
+  一键把旧 `~/.dsh/mcp.json` 与本插件早先写入 profile 的旧 `@deepseek-ai/dsh-mcp-client`
+  行迁移进连接器（同名跳过，旧文件保留，旧行清理）。其他组合层提供的行只显示状态与开关。
 - **输入框 ✨ 提示词优化**：聊天输入框上的按钮把当前草稿交给 DSH 已配置的模型改写，结果**直接写回输入框**，
   并在旁边给一次「撤销」回到原文。默认跟随 DSH 默认模型、默认关闭思考；优化进行中只给文字区盖灰罩与扫光，
   下排按钮照常可用。可在设置里关闭、指定专属路由或自定义系统提示词（见 `lib/optimize.js`）。
@@ -62,7 +63,7 @@ Source/
 │   ├── rules.js      规则模型与注入渲染（纯函数）
 │   ├── store.js      规则与旧 MCP 注册表的文件 IO
 │   ├── settings.js   本插件设置（规则审批档位 + 优化开关）
-│   ├── mcp.js        MCP 官方行：profile patch 托管块读写 + 官方重载
+│   ├── mcp.js        MCP 连接器桥接：订阅连接器列表 + 写入连接器 + 旧格式迁移
 │   ├── optimize.js   提示词优化（复用平台 llm，默认关闭思考）
 │   ├── reveal.js     打开目录 / 定位文件（无 peer 依赖，可单测）
 │   ├── tools.js      z_dsh_control_center_* 工具 + 规则审批闸门
@@ -104,7 +105,7 @@ node scripts/install.mjs
 |---|---|
 | 全局规则 | `~/.dsh/rules/<名称>.md` |
 | 项目规则 | `<工作区>/.dsh/rules/<名称>.md` |
-| MCP 服务器（官方行） | profile `cordis.patch.yml` 里的托管块 |
+| MCP 服务器 | DSH 连接器的自定义服务器（profile 的 `@deepseek-ai/dsh-mcp-manager/server` 行） |
 | 旧 MCP 注册表 | `~/.dsh/mcp.json`（仅迁移来源） |
 | 本插件设置 | `~/.dsh/z-dsh-control-center/settings.json` |
 
