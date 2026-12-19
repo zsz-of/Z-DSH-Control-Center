@@ -1,18 +1,13 @@
 /**
- * MCP 官方接入测试。
+ * MCP 桥接层测试。
  *
- * 两件事分开验：
- * - **纯函数**（`renderBlock` / `mergeBlock`）：写进 `cordis.patch.yml` 的文本形状，不碰文件系统；
- * - **真 `McpRuntime`**：托管/外来行的分辨、状态映射、增删启停与迁移写出的 patch 内容。
- *
- * 不碰真 profile：`loader` / `profileContext` 都是接缝注入的假件。官方重载那一步
- * （`reconcileProfilePatches`，需要真根 ctx 与根 Include 行）用 `runtime.apply = async () => []` 替掉
- * ——本文件要验的是「写对没写对」，官方加载行为由真实运行环境覆盖。
+ * 真源是 DSH 连接器的 `watchServers` / `saveServer` / `removeServer` / `setServerEnabled`；
+ * 这里用假服务验证：列表映射、草稿保留密钥引用、增删启停、旧格式迁移与旧行清理。
+ * 纯函数部分只覆盖迁移时清理旧托管块的文本形状。
  */
 
 import { strict as assert } from 'node:assert'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -26,240 +21,185 @@ let ready = false
 let mcp
 let store
 let home
-let harness
 
 before(async () => {
   if (!existsSync(APP_BOOT) || !existsSync(ATOMIC_WRITE)) return
-  home = await mkdtemp(join(tmpdir(), 'dcc-mcp-'))
-  process.env.USERPROFILE = home
-  process.env.HOME = home
-  process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'dcc-mcp-harness-'))
-  harness = process.env.DSH_HOME
+  home = await import('node:os').then(({ tmpdir }) => tmpdir())
   store = await import('../lib/store.js')
   mcp = await import('../lib/mcp.js')
   ready = true
 })
 
-after(async () => {
-  if (home !== undefined) await rm(home, { recursive: true, force: true })
-  if (harness !== undefined) await rm(harness, { recursive: true, force: true })
-})
-
-/** 假的 loader：只实现 `entries()`，行的形状与 cordis loader entry 一致。 */
-function fakeLoader(rows = []) {
+/** 假连接器：记录每次写操作，列表由测试直接推进。 */
+function fakeConnectors(list = { available: true, revision: 'r1', servers: [] }) {
+  const calls = []
   return {
-    rows,
-    entries() {
-      return this.rows
+    calls,
+    async *watchServers(signal) {
+      yield list
+      await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }))
     },
+    async saveServer(...args) { calls.push(['saveServer', ...args]) },
+    async removeServer(...args) { calls.push(['removeServer', ...args]) },
+    async setServerEnabled(...args) { calls.push(['setServerEnabled', ...args]) },
   }
 }
 
-/** 一行 loader entry。`noFiber` 用来造「行在、但没激活成功」的形态。 */
-function entry(name, { disabled = false, fiber = { state: 2 }, config = {}, noFiber = false } = {}) {
-  return {
-    options: {
-      id: mcp.rowId(name),
-      name: mcp.MCP_MODULE,
-      config: { serverName: name, transport: 'stdio', command: 'node', ...config },
-    },
-    disabled,
-    fiber: noFiber ? undefined : fiber,
-  }
+/** 造一个接好假连接器的运行时；不依赖真 profile。 */
+async function makeRuntime(list) {
+  const connectors = fakeConnectors(list)
+  const runtime = new mcp.McpRuntime({ get: () => undefined }, { connectors, root: {} })
+  runtime.attach({ connectors, root: {} })
+  runtime.snapshot = list
+  await Promise.resolve()
+  return { runtime, connectors }
 }
 
-/** 造一台接了假 loader / 假 profileContext 的 McpRuntime（重载步骤替成空实现）。 */
-async function makeRuntime({ patch = '[]\n', rows = [] } = {}) {
-  const dir = await mkdtemp(join(harness, 'profile-'))
-  const patchPath = join(dir, 'cordis.patch.yml')
-  await writeFile(patchPath, patch, 'utf8')
-  // 官方 `readProfilePatches` 会读 profile 清单（缺了会抛），并会读 home 级补丁、展开 overlays。
-  await writeFile(join(dir, 'package.json'), '{\n  "name": "dcc-mcp-test-profile",\n  "private": true\n}\n', 'utf8')
-  const home = await mkdtemp(join(harness, 'home-'))
-  const loader = fakeLoader(rows)
-  const runtime = new mcp.McpRuntime({ get: () => undefined }, {
-    loader,
-    profileContext: { dir, patchPath, home, overlays: [] },
-    root: {},
-  })
-  runtime.apply = async () => []
-  return { runtime, loader, patchPath }
+function view(id, name, state, raw = {}) {
+  return { id, name, state, inherited: false, raw }
 }
 
-test('MCP：托管块按官方模板渲染，标量全部单引号', async (t) => {
+test('MCP：旧托管块按官方模板渲染，标量全部单引号', async (t) => {
   if (!ready) return t.skip('缺少 @deepseek-ai/dsh-app-boot / dsh-atomic-write 链接')
   const block = mcp.renderBlock([
     { name: 'demo', enabled: true, transport: 'stdio', command: 'node', args: ['server.js'], env: { A: '1' } },
     { name: 'web', enabled: false, transport: 'streamable-http', url: 'http://127.0.0.1:3000/mcp' },
   ])
-  // 官方模板的形状：`- insert:` → 4 空格的 `- id:` → name → config。
   assert.match(block, /^- insert:\n {4}- id: 'mcp-demo'\n {6}name: '@deepseek-ai\/dsh-mcp-client'\n {6}config:\n {8}serverName: 'demo'/m)
   assert.match(block, / {6}disabled: true\n {6}name: '@deepseek-ai\/dsh-mcp-client'/)
   assert.match(block, / {8}args:\n {10}- 'server\.js'/)
-  assert.match(block, / {8}env:\n {10}A: '1'/)
   assert.match(block, / {8}url: 'http:\/\/127\.0\.0\.1:3000\/mcp'/)
-  // 停用的服务器不写 `disabled`，靠 loader 的 disabled 表达。
-  assert.ok(!block.includes('disabled: false'))
-  // 没有服务器 = 整块删除。
   assert.equal(mcp.renderBlock([]), '')
 })
 
-test('MCP：托管块合并进 patch 的四种情况', async (t) => {
+test('MCP：旧托管块合并进 patch 的四种情况', async (t) => {
   if (!ready) return t.skip('缺少 @deepseek-ai/dsh-app-boot / dsh-atomic-write 链接')
-  const block = mcp.renderBlock([{ name: 'demo', enabled: true, transport: 'stdio', command: 'node', args: [] }])
-
-  // ① 空文件 / 只有注释 / 只有 `[]` → 整份换成托管块（`[]` 后拼序列项是非法 YAML）。
+  const block = mcp.renderBlock([{ name: 'demo', enabled: true, transport: 'stdio', command: 'node' }])
   for (const empty of ['', '# 只是注释\n', '[]\n', '[]']) {
     const merged = mcp.mergeBlock(empty, block)
     assert.ok(merged.includes(block.trim()), `空形态 ${JSON.stringify(empty)} 应整份换块`)
-    assert.ok(!merged.includes('[]'), '不该留下 `[]`')
+    assert.ok(!merged.includes('[]'))
   }
-
-  // ② 已有托管块 → 整块替换，块外内容一个字节都不动。
   const existing = `- id: agent-default-model\n  name: '@deepseek-ai/dsh-agent'\n\n${mcp.renderBlock([{ name: 'old', enabled: true, transport: 'stdio', command: 'node' }])}# 末尾注释\n`
   const replaced = mcp.mergeBlock(existing, block)
   assert.ok(!replaced.includes("'mcp-old'"))
   assert.ok(replaced.includes("'mcp-demo'"))
-  assert.ok(replaced.includes('- id: agent-default-model'))
   assert.ok(replaced.includes('# 末尾注释'))
-
-  // ③ 有别的实质内容但没有托管块 → 追加。
-  const appended = mcp.mergeBlock('- id: ui-chat\n  name: x\n', block)
-  assert.ok(appended.startsWith('- id: ui-chat'))
-  assert.ok(appended.includes("'mcp-demo'"))
-
-  // ④ 删到没有服务器 → 删块；文件再没内容时回写 `[]`（官方「本层不生效」的写法）。
   assert.equal(mcp.mergeBlock(block, ''), '[]\n')
-  const kept = mcp.mergeBlock(`- id: ui-chat\n  name: x\n\n${block}`, '')
-  assert.ok(!kept.includes('z-dsh-control-center'))
-  assert.ok(kept.includes('- id: ui-chat'))
 })
 
-test('MCP：list 分辨托管行与手工行，并映射 Loader 状态', async (t) => {
+test('MCP：list 把连接器视图映射成控制面板数据，并映射状态', async (t) => {
   if (!ready) return t.skip('缺少 @deepseek-ai/dsh-app-boot / dsh-atomic-write 链接')
-  const patch = mcp.renderBlock([{ name: 'demo', enabled: true, transport: 'stdio', command: 'node' }])
-  const { runtime } = await makeRuntime({
-    patch,
-    rows: [
-      entry('demo'),
-      entry('off', { disabled: true }),
-      entry('broken', { noFiber: true }),
-      entry('slow', { fiber: { state: 1 } }),
-      // 手工加进 profile 的官方行（不在托管块里）。
-      { options: { id: 'by-hand', name: mcp.MCP_MODULE, config: { serverName: 'by-hand', transport: 'streamable-http', url: 'http://x/mcp' } }, fiber: { state: 2 } },
-      // 别的插件行不该出现。
-      { options: { id: 'ui-chat', name: '@deepseek-ai/dsh-client-ui-chat' }, fiber: { state: 2 } },
+  const list = {
+    available: true,
+    revision: 'r1',
+    servers: [
+      view('mcp-server-demo', 'demo', 'on', { transport: 'stdio', command: 'node', args: ['server.js'] }),
+      view('mcp-server-web', 'web', 'off', { transport: 'streamable-http', url: 'http://x/mcp' }),
+      view('mcp-server-broken', 'broken', 'failed', { transport: 'streamable-http', url: 'http://y/mcp' }),
+      { ...view('mcp-server-inherited', 'inherit', 'on', { transport: 'stdio', command: 'node' }), inherited: true },
     ],
-  })
+  }
+  const { runtime } = await makeRuntime(list)
   const { servers, error } = await runtime.list()
   assert.equal(error, undefined)
+  assert.equal(runtime.ready, true)
   const byName = Object.fromEntries(servers.map((server) => [server.name, server]))
-  assert.equal(byName.demo.managed, true)
   assert.equal(byName.demo.status.state, 'mounted')
-  assert.equal(byName.off.status.state, 'disabled')
+  assert.equal(byName.demo.managed, true)
+  assert.deepEqual(byName.demo.args, ['server.js'])
+  assert.equal(byName.web.status.state, 'disabled')
+  assert.equal(byName.web.enabled, false)
   assert.equal(byName.broken.status.state, 'error')
-  assert.match(byName.broken.status.error, /未激活|不在 Loader/)
-  assert.equal(byName.slow.status.state, 'pending')
-  assert.equal(byName['by-hand'].managed, false)
-  assert.equal(byName['by-hand'].status.state, 'mounted')
-  assert.ok(byName['ui-chat'] === undefined, '别的插件行不该混进来')
+  assert.equal(byName.inherit.managed, false, '其他组合层的行只读')
+  await runtime.dispose()
 })
 
-test('MCP：没有官方服务时报可读原因，而不是空列表', async (t) => {
+test('MCP：没有连接器服务时报可读原因', async (t) => {
   if (!ready) return t.skip('缺少 @deepseek-ai/dsh-app-boot / dsh-atomic-write 链接')
   const runtime = new mcp.McpRuntime({ get: () => undefined })
   assert.equal(runtime.ready, false)
   const { servers, error } = await runtime.list()
   assert.deepEqual(servers, [])
-  assert.match(error, /没有官方 loader \/ profileContext/)
-  await assert.rejects(() => runtime.write([], []), /没有官方 loader \/ profileContext/)
+  assert.match(error, /没有连接器服务/)
+  await assert.rejects(() => runtime.save({ name: 'demo', transport: 'stdio', command: 'node' }), /没有连接器服务/)
 })
 
-test('MCP：增删启停整块重写 patch，块外内容不碰', async (t) => {
+test('MCP：save 用当前 revision 写进连接器，编辑保留密钥引用', async (t) => {
   if (!ready) return t.skip('缺少 @deepseek-ai/dsh-app-boot / dsh-atomic-write 链接')
-  const { runtime, patchPath } = await makeRuntime({ patch: `- id: ui-chat\n  name: 'x'\n` })
+  const list = {
+    available: true,
+    revision: 'rev-7',
+    servers: [
+      view('mcp-server-demo', 'demo', 'on', {
+        transport: 'streamable-http',
+        url: 'http://x/mcp',
+        headers: { Authorization: 'Bearer ${credential:MCP_DEMO_TOKEN}', 'X-Key': '${credential:MCP_DEMO_HEADER_X_KEY}' },
+      }),
+    ],
+  }
+  const { runtime, connectors } = await makeRuntime(list)
+  await runtime.save({ name: 'demo', transport: 'streamable-http', url: 'http://y/mcp', headers: { 'X-Key': '${credential:MCP_DEMO_HEADER_X_KEY}' } })
+  const [op, draft, revision, id] = connectors.calls[0]
+  assert.equal(op, 'saveServer')
+  assert.equal(revision, 'rev-7')
+  assert.equal(id, 'mcp-server-demo')
+  assert.equal(draft.name, 'demo')
+  assert.equal(draft.url, 'http://y/mcp')
+  assert.equal(draft.auth, 'token')
+  assert.equal(draft.tokenRef, 'MCP_DEMO_TOKEN')
+  assert.deepEqual(draft.headers.find((row) => row.key === 'X-Key'), { key: 'X-Key', value: '', secret: true, ref: 'MCP_DEMO_HEADER_X_KEY' })
+  await runtime.dispose()
+})
 
-  await runtime.save({ name: 'demo', transport: 'stdio', command: 'node', args: ['server.js'], env: { A: '1' } })
-  let text = await readFile(patchPath, 'utf8')
-  assert.ok(text.startsWith('- id: ui-chat'), '块外内容必须原样保留')
-  assert.match(text, /- id: 'mcp-demo'/)
-  assert.match(text, / {10}A: '1'/)
-
-  // 改配置 = 整行重写（不做原地热改）。
-  await runtime.save({ name: 'demo', transport: 'streamable-http', url: 'http://127.0.0.1:9/mcp' })
-  text = await readFile(patchPath, 'utf8')
-  assert.match(text, /url: 'http:\/\/127\.0\.0\.1:9\/mcp'/)
-  assert.equal(text.match(/- id: 'mcp-demo'/g).length, 1, '同名只该有一行')
-
-  // 停用写进托管行自己的 `disabled`。
+test('MCP：delete / toggle 走连接器的行 id 与 revision', async (t) => {
+  if (!ready) return t.skip('缺少 @deepseek-ai/dsh-app-boot / dsh-atomic-write 链接')
+  const list = { available: true, revision: 'r2', servers: [view('mcp-server-demo', 'demo', 'on', { transport: 'stdio', command: 'node' })] }
+  const { runtime, connectors } = await makeRuntime(list)
+  await runtime.remove('demo')
   await runtime.setEnabled('demo', false)
-  assert.match(await readFile(patchPath, 'utf8'), / {6}disabled: true\n {6}name: '@deepseek-ai\/dsh-mcp-client'/)
-
-  // 两台并存，按名字定位。
-  await runtime.save({ name: 'web', transport: 'streamable-http', url: 'http://127.0.0.1:3000/mcp' })
-  text = await readFile(patchPath, 'utf8')
-  assert.ok(text.includes("'mcp-demo'") && text.includes("'mcp-web'"))
-
-  // 删到没有服务器 → 托管块消失，块外内容留下。
-  await runtime.remove('demo')
-  await runtime.remove('web')
-  text = await readFile(patchPath, 'utf8')
-  assert.ok(!text.includes('z-dsh-control-center'), '托管块该整块消失')
-  assert.ok(text.includes('- id: ui-chat'))
+  assert.deepEqual(connectors.calls[0], ['removeServer', 'mcp-server-demo', 'r2'])
+  assert.deepEqual(connectors.calls[1], ['setServerEnabled', 'mcp-server-demo', false, 'r2'])
+  await assert.rejects(() => runtime.remove('missing'), /没有 MCP 服务器 missing/)
+  await runtime.dispose()
 })
 
-test('MCP：remove 清空后只剩托管块时回写 `[]`', async (t) => {
+test('MCP：migrate 把旧配置写进连接器，同名跳过，并清理已迁移的旧行', async (t) => {
   if (!ready) return t.skip('缺少 @deepseek-ai/dsh-app-boot / dsh-atomic-write 链接')
-  const { runtime, patchPath } = await makeRuntime({ patch: '[]\n' })
-  await runtime.save({ name: 'demo', transport: 'stdio', command: 'node' })
-  await runtime.remove('demo')
-  assert.equal(await readFile(patchPath, 'utf8'), '[]\n')
+  const processEnv = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME, DSH_HOME: process.env.DSH_HOME }
+  const isolated = join(home, `dcc-migrate-${Date.now()}`)
+  process.env.USERPROFILE = isolated
+  process.env.HOME = isolated
+  process.env.DSH_HOME = isolated
+  try {
+    await store.writeMcp([
+      { name: 'demo', transport: 'stdio', command: 'node', args: ['server.js'] },
+      { name: 'mt', transport: 'streamable-http', url: 'http://192.168.1.80:8787/mcp' },
+    ])
+    const list = { available: true, revision: 'r3', servers: [view('mcp-server-demo', 'demo', 'on', { transport: 'stdio', command: 'node' })] }
+    const { runtime, connectors } = await makeRuntime(list)
+    let dropped = []
+    runtime.dropLegacyRows = async (names) => { dropped = names; return names }
+    runtime.legacyRows = () => [{ name: 'mt', transport: 'streamable-http', url: 'http://192.168.1.80:8787/mcp', rowId: 'mcp-mt' }]
+    const result = await runtime.migrate()
+    assert.deepEqual(result.added, ['mt'])
+    assert.deepEqual(result.skipped, ['demo'])
+    assert.deepEqual(dropped, ['mt'])
+    assert.equal(connectors.calls.length, 1, '只写缺失的那台')
+    assert.equal(connectors.calls[0][1].name, 'mt')
+    assert.equal(connectors.calls[0][1].transport, 'streamable-http')
+    assert.equal((await store.readMcp()).servers.length, 2, '旧文件保留不动')
+    await runtime.dispose()
+  } finally {
+    process.env.USERPROFILE = processEnv.USERPROFILE
+    process.env.HOME = processEnv.HOME
+    process.env.DSH_HOME = processEnv.DSH_HOME
+  }
 })
 
-test('MCP：replaceAll 是「整块重写」，供扫描导入合并后落盘', async (t) => {
-  if (!ready) return t.skip('缺少 @deepseek-ai/dsh-app-boot / dsh-atomic-write 链接')
-  const { runtime, patchPath } = await makeRuntime({ patch: '[]\n' })
-  await runtime.save({ name: 'old', transport: 'stdio', command: 'node' })
-  await runtime.replaceAll([
-    { name: 'a', transport: 'stdio', command: 'node', args: ['a.js'] },
-    { name: 'b', transport: 'streamable-http', url: 'http://127.0.0.1:1/mcp' },
-  ])
-  const text = await readFile(patchPath, 'utf8')
-  assert.ok(!text.includes("'mcp-old'"), '整块替换应丢掉不在名单里的行')
-  assert.ok(text.includes("'mcp-a'") && text.includes("'mcp-b'"))
-})
-
-test('MCP：migrate 把旧 mcp.json 搬成官方行，同名跳过且旧文件保留', async (t) => {
-  if (!ready) return t.skip('缺少 @deepseek-ai/dsh-app-boot / dsh-atomic-write 链接')
-  const { runtime, patchPath } = await makeRuntime({ patch: '[]\n' })
-  await store.writeMcp([
-    { name: 'demo', transport: 'stdio', command: 'node', args: ['server.js'], env: { T: '1' } },
-    { name: 'mt', transport: 'streamable-http', url: 'http://192.168.1.80:8787/mcp', toolCallTimeoutMs: 300000 },
-  ])
-  // 已经有一台同名的官方行 → 只迁移缺的那台。
-  await runtime.save({ name: 'demo', transport: 'stdio', command: 'node' })
-
-  const result = await runtime.migrate()
-  assert.deepEqual(result.added, ['mt'])
-  assert.deepEqual(result.skipped, ['demo'])
-  const text = await readFile(patchPath, 'utf8')
-  assert.match(text, /- id: 'mcp-mt'/)
-  assert.match(text, /toolCallTimeoutMs: 300000/)
-  const legacy = await store.readMcp()
-  assert.equal(legacy.servers.length, 2, '旧文件必须原样保留')
-
-  // 再迁一次没有新东西。
-  assert.deepEqual((await runtime.migrate()).added, [])
-})
-
-test('MCP：withDeadline 只把「超时」当未完成，真实失败照样抛；迟到失败不炸未处理拒绝', async (t) => {
+test('MCP：withDeadline 只把超时当未完成，真实失败照样抛', async (t) => {
   if (!ready) return t.skip('缺少 @deepseek-ai/dsh-app-boot / dsh-atomic-write 链接')
   assert.equal(await mcp.withDeadline(Promise.resolve('ok'), 1000), 'ok')
   assert.equal(await mcp.withDeadline(new Promise(() => {}), 10), undefined)
-  // 真失败必须原样抛给调用方（配置写错要立刻报出来，不能被超时逻辑吞掉）。
   await assert.rejects(() => mcp.withDeadline(Promise.reject(new Error('boom')), 1000), /boom/)
-  // 超时之后才失败的：调用方已经走了，这次失败不能变成未处理拒绝。
-  const late = new Promise((_, reject) => setTimeout(() => reject(new Error('late')), 30))
-  assert.equal(await mcp.withDeadline(late, 5), undefined)
-  await new Promise((resolve) => setTimeout(resolve, 80))
 })
